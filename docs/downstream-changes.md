@@ -21,11 +21,16 @@ change's implementation, tests, and documentation together.
 | [FIX-003](#fix-003-consistent-codex-websocket-session-headers) | Consistent Codex WebSocket session headers | — / Local |
 | [FIX-004](#fix-004-responses-websocket-compaction-error-accounting) | Responses WebSocket compaction error accounting | Local; production errors and offline before/after replay verified |
 | [FIX-005](#fix-005-bounded-large-responses-websocket-response-forwarding) | Bounded large Responses WebSocket response forwarding | — / Local |
+| [FIX-006](#fix-006-bounded-responses-websocket-request-reception) | Bounded Responses WebSocket request reception | Local candidate; reception verified, original conversation pending |
 
 ## Maintenance
 
 - Keep independently upstreamable behaviors in separate entries. Corrective changes
   and regression tests for the same behavior belong to the existing entry.
+- Attribute a correction to an existing FIX only after identifying its deployed
+  version, reproducing the target failure, and verifying recovery in the same
+  scenario. Unit tests and deployment health alone cannot establish that result.
+  Keep untriggered candidates pending and limit work to observed failures.
 - Keep entry IDs stable. Do not renumber or reuse IDs after deleting an entry. Git
   and PR history retain removed entries; no historical archive is maintained here.
 - Use `Local` before submitting a PR. Add its link and set `PR open` when submitted;
@@ -107,8 +112,9 @@ rules, and reject changes instead of creating a replacement connection or
 retrying the incremental input over HTTP or another Provider.
 
 Keep only the prior response's storage mode on each downstream connection and
-pass it through authenticated internal metadata. A later `store:true` request
-cannot make an earlier unstored response durable. Exclude connection-local chains
+pass it through authenticated internal metadata. The immediately preceding
+local result protects the following request even when it sets `store:true`.
+Exclude connection-local chains
 from Replay and fake streaming; complete initial input can still use normal
 routing and HTTP fallback.
 
@@ -257,3 +263,58 @@ and oversized responses.
 This fix is independent of FIX-004's compaction error accounting and temporary
 observation hooks. Keep the FIX-005 implementation and regression tests separate
 from FIX-004.
+
+## FIX-006: Bounded Responses WebSocket request reception
+
+Complete, reassembled UTF-8 client messages previously hit a fixed 32 MiB
+receiver limit before CCH could explain the failure. Accept requests up to
+100 MiB, leave a 128 MiB receiver envelope for a localized structured 413,
+and close with code 1009 only after the error send callback. Rejecting a
+message aborts active work and discards queued requests. The pending budget
+is 128 MiB with a separate 64-message bound.
+
+The three `CCH_RESPONSES_WS_*_MIB` reception settings in `.env.example` are read
+at startup. Positive fractional MiB is supported. Invalid or oversized values
+use defaults. Application limits cannot exceed 100 MiB, and receiver/queue
+limits cannot exceed 128 MiB. Normalization preserves absolute <= hard <= pending.
+The standalone copy step packages the five error dictionaries and translator
+runtime. HTTP and deployment body limits are configured separately.
+
+PR #1484 provides the reception configuration names and design reference.
+The reception implementation and its tests can be proposed separately against
+upstream `dev`. PR #1484 remains open pending a separate disposition.
+[PR #1484](https://github.com/ding113/claude-code-hub/pull/1484)
+
+Full initial requests use the existing upstream eligibility rules. A recognized
+size error received as the first upstream WS event triggers HTTP fallback on the
+same provider through the already merged PR #1483.
+[PR #1483](https://github.com/ding113/claude-code-hub/pull/1483)
+
+The combined regression sends a valid 33 MiB request through the client WS
+receiver, internal HTTP bridge, forwarder, and actual upstream WS adapter. A local
+mock upstream rejects its first WS event with 413, then completes the HTTP retry.
+The test checks input integrity and delivery of `response.completed`, and cleans
+up its own client connection. Existing FIX-002 continuation regressions run
+separately from reception coverage.
+
+Regression coverage covers payload configuration, multibyte and fragmented messages,
+application/receiver boundaries, error acknowledgment before close, active/queued
+request cleanup, and translation resources in an isolated standalone artifact.
+
+### Verification evidence
+
+The production review on 2026-11-05 UTC found 23 `ws_client_error` events with
+`Max payload size exceeded` since 2026-10-28. A controlled 33 MiB reception probe
+closed with 1009 on `claude-code-hub-fix005-release-20261028T082848Z`. On
+`claude-code-hub-responses-ws-a-only-release-20261105T073907Z`, the same probe
+reached JSON parsing, and a 101 MiB probe received structured 413 before close 1009.
+These probes used malformed JSON and establish reception behavior.
+
+The valid 33 MiB regression establishes the local mock upstream's WS-to-HTTP
+fallback path. Successful completion of the original conversation and a real
+upstream request above 32 MiB still require business verification.
+
+The reception patch was also validated on an isolated upstream `dev` checkout
+at the consumed `v0.9.8` baseline. Production build, lint, type checking, reception
+coverage, and upstream fallback regressions passed using that baseline's existing
+transport implementation.

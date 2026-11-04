@@ -101,5 +101,6 @@
   "KEY_LIMIT_TOTAL_EXCEEDS_USER_LIMIT": "Key的总消费上限（{keyLimit}）不能超过用户限额（{userLimit}）",
   "KEY_LIMIT_CONCURRENT_EXCEEDS_USER_LIMIT": "Key的并发Session上限（{keyLimit}）不能超过用户限额（{userLimit}）",
   "NO_DEFAULT_GROUP_PERMISSION": "无权使用 default 分组，您当前没有 default 分组的 Key",
-  "NO_GROUP_PERMISSION": "无权使用以下分组: {groups}"
+  "NO_GROUP_PERMISSION": "无权使用以下分组: {groups}",
+  "RESPONSES_WS_REQUEST_TOO_LARGE": "请求大小为 {actualMiB} MiB，超过 {limitMiB} MiB 上限。请缩小请求内容或开始新会话。"
 }

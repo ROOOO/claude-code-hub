@@ -1,3 +1,8 @@
+import http from "node:http";
+import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
+import type { AddressInfo } from "node:net";
+import { WebSocket, WebSocketServer } from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -164,6 +169,163 @@ function readBodyText(body: BodyInit | undefined): string | null {
   }
   throw new Error(`Unsupported body type: ${Object.prototype.toString.call(body)}`);
 }
+
+describe("large client WS requests with existing upstream size fallback", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it("completes a 33 MiB request over HTTP after upstream WS rejection", async () => {
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+    vi.stubEnv("CCH_RESPONSES_WS_INTERNAL_SECRET", "large-payload-fallback-test");
+    clearResponsesWsUnsupportedCache();
+    const adapter = await vi.importActual<
+      typeof import("@/app/v1/_lib/responses-ws/upstream-adapter")
+    >("@/app/v1/_lib/responses-ws/upstream-adapter");
+    mocks.tryResponsesWebsocketUpstream.mockImplementation(adapter.tryResponsesWebsocketUpstream);
+    mocks.evaluateResponsesWsEligibility.mockResolvedValue({
+      isWebsocketClient: true,
+      eligible: true,
+    });
+    const { handleWebSocketConnection, WS_MAX_PAYLOAD_BYTES } = createRequire(import.meta.url)(
+      "../../../server.js"
+    );
+    const upstreamBodies: Array<{ transport: string; digest: string; previous: unknown }> = [];
+    const internalBytes: number[] = [];
+    const bridgeErrors: unknown[] = [];
+    const digest = (value: unknown) =>
+      createHash("sha256").update(JSON.stringify(value)).digest("hex");
+    const upstream = http.createServer((req, res) => {
+      void (async () => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(Buffer.from(chunk));
+        const body = JSON.parse(Buffer.concat(chunks).toString());
+        upstreamBodies.push({
+          transport: "http",
+          digest: digest(body.input),
+          previous: body.previous_response_id,
+        });
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end('data: {"type":"response.completed","response":{"id":"http-complete"}}\n\n');
+      })().catch((error) => {
+        bridgeErrors.push(error);
+        res.writeHead(500).end();
+      });
+    });
+    const upstreamWss = new WebSocketServer({ server: upstream });
+    upstreamWss.on("connection", (socket) => {
+      socket.on("message", (data) => {
+        const body = JSON.parse(data.toString());
+        upstreamBodies.push({
+          transport: "websocket",
+          digest: digest(body.input),
+          previous: body.previous_response_id,
+        });
+        socket.send(
+          JSON.stringify({
+            type: "error",
+            status: 413,
+            error: { code: "payload_too_large", message: "Payload too large" },
+          })
+        );
+      });
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const provider = createProvider();
+    provider.url = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/v1/responses`;
+    const { doForward } = ProxyForwarder as unknown as {
+      doForward: (session: ProxySession, provider: Provider, baseUrl: string) => Promise<Response>;
+    };
+    const gateway = http.createServer((req, res) => {
+      void (async () => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(Buffer.from(chunk));
+        const body = Buffer.concat(chunks).toString();
+        internalBytes.push(Buffer.byteLength(body));
+        const session = createRawPassthroughSession(body, req.headers as Record<string, string>);
+        session.requestUrl = new URL("http://gateway.test/v1/responses");
+        const response = await doForward(session, provider, provider.url);
+        res.writeHead(response.status, Object.fromEntries(response.headers));
+        res.end(await response.text());
+      })().catch((error) => {
+        bridgeErrors.push(error);
+        res.writeHead(500).end();
+      });
+    });
+    const gatewayWss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD_BYTES });
+    gateway.on("upgrade", (req, socket, head) => {
+      gatewayWss.handleUpgrade(req, socket, head, (ws) => {
+        void handleWebSocketConnection(ws, req, {
+          hostname: "127.0.0.1",
+          port: (gateway.address() as AddressInfo).port,
+        });
+      });
+    });
+    await new Promise<void>((resolve) => gateway.listen(0, "127.0.0.1", resolve));
+    let client: WebSocket | undefined;
+    try {
+      const frame = {
+        type: "response.create",
+        model: "gpt-5.5",
+        store: false,
+        stream: true,
+        input: [{ role: "user", content: "" }],
+      };
+      frame.input[0].content = "x".repeat(33 * 1024 * 1024 - JSON.stringify(frame).length);
+      expect(Buffer.byteLength(JSON.stringify(frame))).toBe(33 * 1024 * 1024);
+      const events: Array<{ type?: string; response?: { id: string } }> = [];
+      await new Promise<void>((resolve, reject) => {
+        const socket = new WebSocket(
+          `ws://127.0.0.1:${(gateway.address() as AddressInfo).port}/v1/responses`
+        );
+        client = socket;
+        const timer = setTimeout(() => {
+          socket.terminate();
+          reject(new Error("Timed out awaiting the terminal event"));
+        }, 15_000);
+        socket.on("open", () => socket.send(JSON.stringify(frame)));
+        socket.on("message", (data) => {
+          const event = JSON.parse(data.toString());
+          events.push(event);
+          if (event.type === "response.completed" || event.type === "error") {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        socket.on("error", (error) => {
+          clearTimeout(timer);
+          reject(error);
+        });
+        socket.on("close", () => {
+          clearTimeout(timer);
+          reject(new Error("WebSocket closed before the terminal event"));
+        });
+      });
+      expect(events).toEqual([{ type: "response.completed", response: { id: "http-complete" } }]);
+      expect(upstreamBodies).toEqual([
+        { transport: "websocket", digest: digest(frame.input), previous: undefined },
+        { transport: "http", digest: digest(frame.input), previous: undefined },
+      ]);
+      expect(internalBytes).toHaveLength(1);
+      expect(internalBytes[0]).toBeGreaterThan(32 * 1024 * 1024);
+      expect(isResponsesWsUnsupported(provider.id, null).unsupported).toBe(false);
+      expect(bridgeErrors).toEqual([]);
+    } finally {
+      client?.terminate();
+      adapter.clearResponsesWsSessionsForTests();
+      for (const server of [gatewayWss, upstreamWss]) {
+        for (const client of server.clients) client.terminate();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+      for (const server of [gateway, upstream]) {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+  }, 30_000);
+});
 
 describe("ProxyForwarder raw passthrough regression", () => {
   beforeEach(() => {

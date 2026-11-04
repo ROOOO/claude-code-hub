@@ -101,5 +101,6 @@
   "EXPIRES_AT_TOO_FAR": "有効期限は10年を超えることはできません",
   "CANNOT_DISABLE_SELF": "自分のアカウントを無効にすることはできません",
   "NO_DEFAULT_GROUP_PERMISSION": "defaultグループを使用する権限がありません。defaultグループのキーを持っていません",
-  "NO_GROUP_PERMISSION": "以下のグループを使用する権限がありません: {groups}"
+  "NO_GROUP_PERMISSION": "以下のグループを使用する権限がありません: {groups}",
+  "RESPONSES_WS_REQUEST_TOO_LARGE": "リクエストのサイズは {actualMiB} MiB で、上限の {limitMiB} MiB を超えています。リクエストを小さくするか、新しいセッションを開始してください。"
 }

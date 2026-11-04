@@ -34,6 +34,9 @@ const {
   createSseOutputBuffer,
 } = require("./server-lib/responses-ws-output");
 
+const { readResponsesWsPayloadLimits } = require("./server-lib/responses-ws-payload");
+const { formatWsPayloadTooLargeMessage } = require("./server-lib/responses-ws-error-message");
+
 function isNextDevMode(nodeEnv) {
   return nodeEnv !== "production";
 }
@@ -69,17 +72,15 @@ const RESERVED_INTERNAL_HEADER_PREFIX = "x-cch-";
 // Per-WebSocket-connection guardrails: cap the queue depth and total queued
 // bytes to make a misbehaving / malicious client a bounded-memory event.
 const MAX_PENDING_FRAMES = 64;
-const MAX_PENDING_BYTES = 64 * 1024 * 1024; // 64 MiB across all queued frames
+const WS_PAYLOAD_LIMITS = readResponsesWsPayloadLimits();
+const MAX_PENDING_BYTES = WS_PAYLOAD_LIMITS.pending;
 const MAX_PENDING_OUTBOUND_BYTES = MAX_WS_OUTPUT_MESSAGE_BYTES;
 const REQUEST_BODY_DRAIN_TIMEOUT_MS = 30_000;
 const OUTBOUND_SEND_TIMEOUT_MS = 30_000;
 
-// Maximum payload size for any single inbound WS frame. The default `ws`
-// limit is 100 MiB. We pick 32 MiB to accommodate Codex requests that ship
-// large conversation history alongside the prompt — a tighter cap caused the
-// `ws` library to socket.destroy() (TCP RST) without sending a close frame,
-// surfacing on the client as "Connection reset without closing handshake".
-const WS_MAX_PAYLOAD_BYTES = 32 * 1024 * 1024; // 32 MiB per frame
+// Bound the complete reassembled message while leaving room above the application
+// limit for a structured error before the receiver rejects the payload.
+const WS_MAX_PAYLOAD_BYTES = WS_PAYLOAD_LIMITS.hard;
 
 const TERMINAL_EVENT_TYPES = new Set([
   "response.completed",
@@ -257,7 +258,7 @@ function sanitizedRequestPath(rawUrl) {
   }
 }
 
-async function handleWebSocketConnection(ws, req, internalHttpTarget) {
+async function handleWebSocketConnection(ws, req, internalHttpTarget, payloadLimits = WS_PAYLOAD_LIMITS) {
   const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
   const queryModel = url.searchParams.get("model");
   const responsesWsSessionId = randomUUID();
@@ -359,13 +360,17 @@ async function handleWebSocketConnection(ws, req, internalHttpTarget) {
       log("warn", "ws_client_close_failed", { error: String(err) });
     }
   };
-  const sendErrorAndClose = (error, close) => {
+  const sendErrorAndClose = (error, close, status) => {
     if (closed || closing) return;
     closing = true;
     abortCurrentInternalReq();
     dropPendingFrames();
     const finish = () => requestClose(close.code, close.reason);
-    safeSend(ws, { type: "error", error }, { onSuccess: finish, onFailure: finish });
+    safeSend(
+      ws,
+      { type: "error", ...(status === undefined ? {} : { status }), error },
+      { onSuccess: finish, onFailure: finish }
+    );
   };
 
   ws.on("close", finalize);
@@ -526,7 +531,22 @@ async function handleWebSocketConnection(ws, req, internalHttpTarget) {
     }
     const text = data.toString("utf8");
     const size = Buffer.byteLength(text, "utf8");
-    if (pending.length >= MAX_PENDING_FRAMES || pendingBytes + size > MAX_PENDING_BYTES) {
+    if (size > payloadLimits.absolute) {
+      log("warn", "ws_request_payload_too_large", {
+        payloadBytes: size,
+        limitBytes: payloadLimits.absolute,
+      });
+      sendErrorAndClose(
+        {
+          code: "request_payload_too_large",
+          message: formatWsPayloadTooLargeMessage(req.headers, size, payloadLimits.absolute),
+        },
+        { code: 1009, reason: "request_payload_too_large" },
+        413
+      );
+      return;
+    }
+    if (pending.length >= MAX_PENDING_FRAMES || pendingBytes + size > payloadLimits.pending) {
       log("warn", "ws_pending_overflow", {
         pendingFrames: pending.length,
         pendingBytes,
