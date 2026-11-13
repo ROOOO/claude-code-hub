@@ -1,4 +1,4 @@
-import { parseSSEData } from "@/lib/utils/sse";
+import { isSSEText, parseSSEData } from "@/lib/utils/sse";
 
 /**
  * 上游“假 200”错误检测（仅用于内部统计/熔断/故障转移判定）。
@@ -202,50 +202,88 @@ function normalizeStructuredErrorMarker(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim().toLowerCase() : null;
 }
 
+function inferStructuredErrorObjectStatusCode(
+  parsed: Record<string, unknown>
+): UpstreamErrorStatusInferenceResult | null {
+  const response = isPlainRecord(parsed.response) ? parsed.response : null;
+  const containers = [
+    parsed,
+    isPlainRecord(parsed.error) ? parsed.error : null,
+    response,
+    response && isPlainRecord(response.error) ? response.error : null,
+  ];
+
+  for (const container of containers) {
+    if (!container) continue;
+    for (const field of ["status", "status_code", "statusCode", "code"] as const) {
+      const statusCode = toHttpErrorStatus(container[field]);
+      if (statusCode !== null) {
+        return { statusCode, matcherId: "structured_status" };
+      }
+    }
+  }
+
+  for (const container of containers) {
+    if (!container) continue;
+    const type = normalizeStructuredErrorMarker(container.type);
+    const code = normalizeStructuredErrorMarker(container.code);
+    const status = normalizeStructuredErrorMarker(container.status);
+    if (
+      (type !== null && STRUCTURED_BAD_REQUEST_TYPES.has(type)) ||
+      (code !== null && STRUCTURED_BAD_REQUEST_CODES.has(code)) ||
+      status === "invalid_argument"
+    ) {
+      return { statusCode: 400, matcherId: "structured_bad_request" };
+    }
+  }
+  return null;
+}
+
 /** 优先读取错误 JSON 中明确携带的 HTTP 状态，避免再靠错误文案猜测。 */
 function inferStructuredErrorStatusCode(text: string): UpstreamErrorStatusInferenceResult | null {
   if (!text.startsWith("{")) return null;
-
   try {
-    const parsed = JSON.parse(text) as unknown;
-    if (!isPlainRecord(parsed)) return null;
-
-    const response = isPlainRecord(parsed.response) ? parsed.response : null;
-    const containers = [
-      parsed,
-      isPlainRecord(parsed.error) ? parsed.error : null,
-      response,
-      response && isPlainRecord(response.error) ? response.error : null,
-    ];
-
-    for (const container of containers) {
-      if (!container) continue;
-      for (const field of ["status", "status_code", "statusCode", "code"] as const) {
-        const statusCode = toHttpErrorStatus(container[field]);
-        if (statusCode !== null) {
-          return { statusCode, matcherId: "structured_status" };
-        }
-      }
-    }
-
-    for (const container of containers) {
-      if (!container) continue;
-      const type = normalizeStructuredErrorMarker(container.type);
-      const code = normalizeStructuredErrorMarker(container.code);
-      const status = normalizeStructuredErrorMarker(container.status);
-      if (
-        (type !== null && STRUCTURED_BAD_REQUEST_TYPES.has(type)) ||
-        (code !== null && STRUCTURED_BAD_REQUEST_CODES.has(code)) ||
-        status === "invalid_argument"
-      ) {
-        return { statusCode: 400, matcherId: "structured_bad_request" };
-      }
-    }
+    const parsed: unknown = JSON.parse(text);
+    return isPlainRecord(parsed) ? inferStructuredErrorObjectStatusCode(parsed) : null;
   } catch {
-    // 非 JSON 错误继续走现有文本规则。
+    return null;
   }
+}
 
+function inferErrorTextStatusCode(text: string): UpstreamErrorStatusInferenceResult | null {
+  const limited = text.slice(0, STATUS_INFERENCE_MAX_CHARS);
+  for (const matcher of ERROR_STATUS_MATCHERS) {
+    if (matcher.re.test(limited)) {
+      return { statusCode: matcher.statusCode, matcherId: matcher.matcherId };
+    }
+  }
   return null;
+}
+
+function inferSseErrorStatusCode(text: string): UpstreamErrorStatusInferenceResult | null {
+  const error = findFirstSseError(text, {
+    maxJsonCharsForMessageCheck: DEFAULT_MAX_JSON_CHARS_FOR_MESSAGE_CHECK,
+    messageKeyword: DEFAULT_MESSAGE_KEYWORD,
+  });
+  if (!error) return null;
+
+  const structured = inferStructuredErrorObjectStatusCode(error.data);
+  if (structured) return structured;
+
+  // Only inspect error fields. Response echoes, generated content and metadata
+  // can contain status-like words without describing the upstream failure.
+  const response = isPlainRecord(error.data.response) ? error.data.response : null;
+  const values = [error.data.error, response?.error];
+  const containers = [error.data, ...values.filter(isPlainRecord)];
+  const fields = [
+    ...values.filter((value): value is string => typeof value === "string"),
+    ...containers.flatMap((container) =>
+      [container.message, container.type, container.code].filter(
+        (value): value is string => typeof value === "string"
+      )
+    ),
+  ];
+  return inferErrorTextStatusCode(fields.join("\n"));
 }
 
 /**
@@ -266,6 +304,10 @@ export function inferUpstreamErrorStatusCodeFromText(
     trimmed = trimmed.slice(1).trimStart();
   }
 
+  if (isSSEText(trimmed) || trimmed.startsWith(":")) {
+    return inferSseErrorStatusCode(trimmed);
+  }
+
   const limited =
     trimmed.length > STATUS_INFERENCE_MAX_CHARS
       ? trimmed.slice(0, STATUS_INFERENCE_MAX_CHARS)
@@ -274,13 +316,7 @@ export function inferUpstreamErrorStatusCodeFromText(
   const structured = inferStructuredErrorStatusCode(limited);
   if (structured) return structured;
 
-  for (const matcher of ERROR_STATUS_MATCHERS) {
-    if (matcher.re.test(limited)) {
-      return { statusCode: matcher.statusCode, matcherId: matcher.matcherId };
-    }
-  }
-
-  return null;
+  return inferErrorTextStatusCode(limited);
 }
 
 /**
@@ -540,6 +576,14 @@ export function detectUpstreamErrorFromSseOrJsonText(
     return { isError: false };
   }
 
+  return findFirstSseError(text, merged)?.detection ?? { isError: false };
+}
+
+/** Share error selection so status attribution cannot use a different event. */
+function findFirstSseError(
+  text: string,
+  options: Required<Pick<DetectionOptions, "maxJsonCharsForMessageCheck" | "messageKeyword">>
+): { data: Record<string, unknown>; detection: UpstreamErrorDetectionResult } | null {
   // parseSSEData 会把每个事件的 data 尝试解析成对象；我们只对 object data 做结构化判定。
   const events = parseSSEData(text);
   for (const evt of events) {
@@ -554,8 +598,8 @@ export function detectUpstreamErrorFromSseOrJsonText(
     const errorValue = eventData.error;
     const messageValue = eventData.message;
     if (!hasNonEmptyValue(errorValue) && typeof messageValue === "string") {
-      if (messageValue.length >= merged.maxJsonCharsForMessageCheck) {
-        chars = merged.maxJsonCharsForMessageCheck; // >= 阈值即可跳过 message 关键字判定
+      if (messageValue.length >= options.maxJsonCharsForMessageCheck) {
+        chars = options.maxJsonCharsForMessageCheck; // >= 阈值即可跳过 message 关键字判定
       } else {
         try {
           chars = JSON.stringify(eventData).length;
@@ -566,9 +610,9 @@ export function detectUpstreamErrorFromSseOrJsonText(
       }
     }
 
-    const res = detectFromJsonObject(eventData, chars, merged);
-    if (res.isError) return res;
+    const detection = detectFromJsonObject(eventData, chars, options);
+    if (detection.isError) return { data: eventData, detection };
   }
 
-  return { isError: false };
+  return null;
 }
