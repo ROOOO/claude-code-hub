@@ -1,5 +1,7 @@
+import type { AddressInfo } from "node:net";
 import { Context } from "hono";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { WebSocketServer } from "ws";
 import { ProxyResponseHandler } from "@/app/v1/_lib/proxy/response-handler";
 import {
   acquireDetachedStreamLease,
@@ -7,7 +9,11 @@ import {
 } from "@/app/v1/_lib/proxy/detached-stream-budget";
 import { ProxySession, type MessageContext } from "@/app/v1/_lib/proxy/session";
 import { setDeferredStreamingFinalization } from "@/app/v1/_lib/proxy/stream-finalization";
-import type { ResponsesWsOutcomeState } from "@/app/v1/_lib/responses-ws/continuation";
+import {
+  getResponsesWsOutcome,
+  type ResponsesWsOutcomeState,
+} from "@/app/v1/_lib/responses-ws/continuation";
+import { tryResponsesWebsocketUpstream } from "@/app/v1/_lib/responses-ws/upstream-adapter";
 import type { Key } from "@/types/key";
 import type { Provider } from "@/types/provider";
 import type { User } from "@/types/user";
@@ -430,7 +436,7 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
       const status = compaction ? 409 : 400;
       const source = new ReadableStream<Uint8Array>({
         pull(controller) {
-          outcome.continuationError = { code: "previous_response_not_found", status };
+          outcome.terminalError = { code: "previous_response_not_found", status };
           controller.enqueue(new TextEncoder().encode(body));
           controller.close();
         },
@@ -452,6 +458,169 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
       expect(releaseAgent).toHaveBeenCalledOnce();
       expect(mocks.trackerEnd).toHaveBeenCalledOnce();
       expect(mocks.replayComplete).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    { code: "context_length_exceeded", status: 400 },
+    { code: "server_error", status: 502 },
+    { code: "UPSTREAM_PROTOCOL_ERROR", status: 502 },
+  ])(
+    "records a trusted raw WS terminal error $code without success effects",
+    async (terminalError) => {
+      const { releaseAgent, session } = await createSession({
+        pathname: "/v1/responses",
+        body: { model: "codex-test", stream: true, input: [{ type: "compaction_trigger" }] },
+      });
+      session.setProvider({ ...createProvider(), providerType: "codex" });
+      session.originalFormat = "response";
+      expect(session.getEndpointPolicy().kind).toBe("raw_passthrough");
+      const outcome: ResponsesWsOutcomeState = {
+        generation: "raw-error-generation",
+        connectionLocal: false,
+      };
+      setDeferredStreamingFinalization(session, {
+        providerId: session.provider!.id,
+        providerName: session.provider!.name,
+        providerPriority: 0,
+        attemptNumber: 1,
+        totalProvidersAttempted: 1,
+        isFirstAttempt: true,
+        isFailoverSuccess: false,
+        endpointId: 109,
+        endpointUrl: session.provider!.url,
+        upstreamStatusCode: 200,
+        responsesWsOutcome: outcome,
+      });
+      const body = `data: ${JSON.stringify({ type: "error", error: { code: terminalError.code } })}\n\n`;
+      const source = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          outcome.terminalError = terminalError;
+          controller.enqueue(new TextEncoder().encode(body));
+          controller.close();
+        },
+      });
+      const returned = await ProxyResponseHandler.dispatch(session, sseResponse(source));
+      expect(await returned.text()).toBe(body);
+      await settleTasks();
+      expect(mocks.durable).toHaveBeenCalledExactlyOnceWith(
+        MESSAGE.id,
+        expect.objectContaining({
+          statusCode: terminalError.status,
+          errorMessage: terminalError.code,
+        }),
+        expect.objectContaining({ onCommitted: expect.any(Function) })
+      );
+      expect(session.getProviderChain()).toContainEqual(
+        expect.objectContaining({
+          statusCode: terminalError.status,
+          errorMessage: terminalError.code,
+        })
+      );
+      expect(session.getProviderChain()).not.toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ reason: expect.stringMatching(/^(request|retry)_success$/) }),
+        ])
+      );
+      expect(releaseAgent).toHaveBeenCalledOnce();
+      expect(mocks.trackerEnd).toHaveBeenCalledOnce();
+      expect(mocks.replayComplete).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    { code: "websocket_connection_limit_reached", status: 400 },
+    { code: "upstream_websocket_lost", status: 502 },
+  ])(
+    "replays an observed upstream WS compaction error $code as failure",
+    async ({ code, status }) => {
+      const body = {
+        model: "codex-test",
+        stream: true,
+        store: false,
+        input: [{ type: "compaction_trigger" }],
+      };
+      const { releaseAgent, session } = await createSession({
+        pathname: "/v1/responses/compact",
+        body,
+      });
+      const provider = { ...createProvider(), providerType: "codex" as const };
+      session.setProvider(provider);
+      session.originalFormat = "response";
+      expect(session.getEndpointPolicy().kind).toBe("raw_passthrough");
+
+      const createdFrame = JSON.stringify({
+        type: "response.created",
+        response: { id: "resp_observed_compaction" },
+      });
+      const errorFrame = JSON.stringify({ type: "error", status, error: { code } });
+      const upstream = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+      const abortController = new AbortController();
+      upstream.on("connection", (socket) => {
+        socket.once("message", () => {
+          socket.send(createdFrame);
+          socket.send(errorFrame);
+        });
+      });
+
+      try {
+        await new Promise<void>((resolve, reject) => {
+          upstream.once("listening", resolve);
+          upstream.once("error", reject);
+        });
+        const upstreamUrl = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/v1/responses`;
+        const result = await tryResponsesWebsocketUpstream({
+          provider,
+          upstreamUrl,
+          upstreamHeaders: {},
+          body,
+          abortSignal: abortController.signal,
+        });
+        if (!("response" in result)) throw new Error("mock WS did not connect");
+        expect(result.response.status).toBe(200);
+        setDeferredStreamingFinalization(session, {
+          providerId: provider.id,
+          providerName: provider.name,
+          providerPriority: provider.priority,
+          attemptNumber: 1,
+          totalProvidersAttempted: 1,
+          isFirstAttempt: true,
+          isFailoverSuccess: false,
+          endpointId: 109,
+          endpointUrl: upstreamUrl,
+          upstreamStatusCode: result.response.status,
+          responsesWsOutcome: getResponsesWsOutcome(result.response),
+        });
+
+        const returned = await ProxyResponseHandler.dispatch(session, result.response);
+        expect(await returned.text()).toBe(`data: ${createdFrame}\n\ndata: ${errorFrame}\n\n`);
+        await settleTasks();
+
+        expect(mocks.durable).toHaveBeenCalledExactlyOnceWith(
+          MESSAGE.id,
+          expect.objectContaining({ statusCode: status, errorMessage: code }),
+          expect.objectContaining({ onCommitted: expect.any(Function) })
+        );
+        expect(session.getProviderChain()).toContainEqual(
+          expect.objectContaining({
+            reason: "retry_failed",
+            statusCode: status,
+            errorMessage: code,
+          })
+        );
+        expect(session.getProviderChain()).not.toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ reason: expect.stringMatching(/^(request|retry)_success$/) }),
+          ])
+        );
+        expect(releaseAgent).toHaveBeenCalledOnce();
+        expect(mocks.trackerEnd).toHaveBeenCalledOnce();
+        expect(mocks.replayComplete).not.toHaveBeenCalled();
+      } finally {
+        abortController.abort();
+        for (const socket of upstream.clients) socket.terminate();
+        await new Promise<void>((resolve) => upstream.close(() => resolve()));
+      }
     }
   );
 

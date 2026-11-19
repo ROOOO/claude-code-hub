@@ -19,6 +19,7 @@ change's implementation, tests, and documentation together.
 | [FIX-001](#fix-001-exclusive-responses-websocket-upgrades) | Exclusive Responses WebSocket upgrades | — / Local |
 | [FIX-002](#fix-002-connection-local-responses-continuation) | Connection-local Responses continuation | — / Local |
 | [FIX-003](#fix-003-consistent-codex-websocket-session-headers) | Consistent Codex WebSocket session headers | — / Local |
+| [FIX-004](#fix-004-responses-websocket-compaction-error-accounting) | Responses WebSocket compaction error accounting | Local; production errors and offline before/after replay verified |
 | [FIX-005](#fix-005-bounded-large-responses-websocket-response-forwarding) | Bounded large Responses WebSocket response forwarding | — / Local |
 
 ## Maintenance
@@ -156,6 +157,63 @@ these sources are unavailable. Keep complete fingerprint checks for route,
 credential, and other header changes. This fix can be submitted independently of
 FIX-002 and FIX-004.
 
+
+## FIX-004: Responses WebSocket compaction error accounting
+
+Code: [continuation.ts](../src/app/v1/_lib/responses-ws/continuation.ts),
+[upstream-adapter.ts](../src/app/v1/_lib/responses-ws/upstream-adapter.ts),
+[response-handler.ts](../src/app/v1/_lib/proxy/response-handler.ts).
+Tests: [continuation.test.ts](../src/app/v1/_lib/responses-ws/__tests__/continuation.test.ts),
+[upstream-adapter.test.ts](../src/app/v1/_lib/responses-ws/__tests__/upstream-adapter.test.ts),
+[response-handler-endpoint-circuit-isolation.test.ts](../tests/unit/proxy/response-handler-endpoint-circuit-isolation.test.ts),
+[response-handler-stream-terminal.test.ts](../tests/unit/proxy/response-handler-stream-terminal.test.ts).
+
+### Symptoms
+
+A genuine upstream WebSocket `error` or `response.failed` event can be recorded
+as a successful HTTP 200 during Remote Compaction v2, even though the client
+receives the upstream error.
+
+### Cause
+
+Compaction's raw response policy skips general body diagnostics. The upstream
+WebSocket adapter presents a streaming HTTP 200 response, so finalization needs
+trusted transport metadata to distinguish an upstream terminal error from
+success. This accounting defect also exists in the consumed upstream baseline;
+it was not introduced by FIX-002.
+
+### Solution
+
+Extend [FIX-002](#fix-002-connection-local-responses-continuation)'s shared outcome
+with the first genuine upstream terminal error's code and status. Raw compaction
+finalization uses that result to record failure, suppress successful completion
+side effects, and release request resources once. Preserve early capture of
+`previous_response_not_found`, its 400/409 status, and its exemption from Provider
+health penalties. Keep ordinary HTTP raw responses opaque and leave normal
+response diagnostics and adapter-generated disconnect errors unchanged.
+
+FIX-004 depends on FIX-002's trusted outcome mechanism, which is already present
+on the fork's remote `dev`. It can be submitted independently of the request
+reception changes. Temporary observation instrumentation is excluded from this fix.
+
+### Verification evidence
+
+The deployed fix handled nine genuine upstream compaction errors between
+2026-11-14 09:24 and 2026-11-19 00:50 (Asia/Shanghai): eight
+`websocket_connection_limit_reached` errors with status 400 and one
+`upstream_websocket_lost` error with status 502. For every request, observation
+logs linked the upstream error to the trusted outcome, failed finalization, and
+durable commit. Database rows retained the matching error code and status with
+a `retry_failed` chain entry instead of a successful attempt. Representative
+request IDs are 1034076 for status 400 and 992256 for status 502.
+
+An offline regression reconstructs these recorded error codes and statuses
+using a local WebSocket server, the real upstream adapter, and the response
+handler. Without this fix, both cases reproduce an incorrectly persisted HTTP
+200 and `request_success`. With the fix, they persist 400/502 failures, preserve
+the forwarded error events, and release resources once. The regression does
+not depend on observation instrumentation. It reconstructs error events rather
+than replaying retained production request bodies.
 
 ## FIX-005: Bounded large Responses WebSocket response forwarding
 
